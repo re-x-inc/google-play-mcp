@@ -3,13 +3,13 @@
 A minimal [MCP](https://modelcontextprotocol.io/) server (stdio transport) that wraps the
 Google Play **Android Publisher API v3** for subscription catalog inspection, track
 inspection, regional base-plan price updates, and store listing edits (text and feature
-graphic per language).
+graphic per language), plus read-only install statistics from the Play bulk report CSVs.
 
 - Transport: stdio, newline-delimited JSON-RPC 2.0. No network port is opened.
 - Auth: a Google Cloud service account key file, read only inside this process.
   The key is never written to stdout, logs, request bodies, or error messages.
 - Read tools: `play_list_subscriptions`, `play_get_subscription`, `play_get_track`,
-  `play_get_listings`, `play_validate_edit`.
+  `play_get_listings`, `play_get_install_stats`, `play_validate_edit`.
 - Write tools: `play_patch_base_plan_price` (prices), and the store listing edit flow
   `play_create_edit` → `play_update_listings` / `play_upload_feature_graphic` →
   `play_commit_edit` (or `play_delete_edit`).
@@ -40,7 +40,14 @@ small and auditable. Dependencies are `google-auth` and `requests` only.
 4. Store the key file outside this repository, with restrictive permissions
    (`chmod 600`). The `.gitignore` excludes `*.json` as a safety net, but do not rely on it.
 
-The OAuth scope used is `https://www.googleapis.com/auth/androidpublisher`.
+The OAuth scope used is `https://www.googleapis.com/auth/androidpublisher`;
+`play_get_install_stats` uses `https://www.googleapis.com/auth/devstorage.read_only`.
+
+For `play_get_install_stats`, the service account also needs *View app information and
+download bulk reports (read-only)*, and the server needs the report bucket name
+(`pubsite_prod_...`; Play Console → *Download reports* → *Statistics* → *Copy Cloud
+Storage URI*). Set `GOOGLE_PLAY_REPORTS_BUCKET`, or write the name on the first line of
+`~/.config/google-play-mcp/reports_bucket`.
 
 ### 2. Install
 
@@ -149,6 +156,25 @@ Output:
 `{ packageName, track, releases: [{name, status, versionCodes, userFraction, inAppUpdatePriority, countryTargeting, releaseNotes}], edit: {id, committed: false, deleted} }`.
 `status` is `draft` | `inProgress` | `halted` | `completed`. `releases` is empty when the
 track has no active release.
+
+### `play_get_install_stats` (read)
+
+Reads `stats/installs/installs_<package>_<YYYYMM>_overview.csv` (UTF-16) from the report
+bucket. There is no Android Publisher API method for install counts.
+
+| Input | Type | Required | Notes |
+|---|---|---|---|
+| `packageName` | string | yes | |
+| `month` | string | no | `YYYY-MM`; default: latest month that has a report |
+
+Output: `{ packageName, month, availableMonths, latest: Day, monthTotals, days: [Day] }`, where
+`Day` is `{ date, activeDeviceInstalls, dailyDeviceInstalls, dailyDeviceUninstalls, dailyUserInstalls, dailyUserUninstalls }`.
+
+- `activeDeviceInstalls` (CSV *Active Device Installs*) counts devices that have the app
+  installed. It is not a user count.
+- The CSV column *Total User Installs* is not returned: it was 0 in every row we observed.
+- `monthTotals` sums the `daily*` values over the days present in the file.
+- Reports lag by a few days; check `latest.date`.
 
 ### `play_patch_base_plan_price` (write)
 

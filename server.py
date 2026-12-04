@@ -13,18 +13,22 @@
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import os
+import re
 import sys
 import traceback
 from typing import Any
+from urllib.parse import quote
 
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
 SERVER_NAME = "google-play-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 
@@ -34,6 +38,11 @@ UPLOAD_BASE = "https://androidpublisher.googleapis.com/upload/androidpublisher/v
 # 鍵ファイルの「パス」は環境変数 GOOGLE_PLAY_SA_KEY_FILE で受け取る（必須）。
 # 鍵の中身は環境変数・引数・リクエスト本文・ログに一切載せない。
 KEY_FILE_ENV = "GOOGLE_PLAY_SA_KEY_FILE"
+# 一括レポートのバケット名（pubsite_prod_...）。環境変数が無ければ設定ファイルの 1 行目を読む。
+REPORTS_BUCKET_ENV = "GOOGLE_PLAY_REPORTS_BUCKET"
+REPORTS_BUCKET_FILE = "~/.config/google-play-mcp/reports_bucket"
+STORAGE_SCOPES = ["https://www.googleapis.com/auth/devstorage.read_only"]
+STORAGE_BASE = "https://storage.googleapis.com/storage/v1/b"
 DEFAULT_REGIONS_VERSION = "2022/02"
 HTTP_TIMEOUT = 60
 UPLOAD_TIMEOUT = 300
@@ -70,6 +79,8 @@ class PlayClient:
         creds = service_account.Credentials.from_service_account_file(key_file, scopes=SCOPES)
         self.service_account_email = creds.service_account_email
         self.session = AuthorizedSession(creds)
+        # レポートバケットは別スコープ（読み取り専用）の資格で読む
+        self.storage_session = AuthorizedSession(creds.with_scopes(STORAGE_SCOPES))
 
     def request(self, method: str, path: str, *, params: dict | None = None, body: Any = None,
                 data: bytes | None = None, content_type: str | None = None, upload: bool = False) -> Any:
@@ -91,6 +102,26 @@ class PlayClient:
             # 送信した URL にはクエリ(updateMask 等)しか無く、資格情報は含まない
             raise PlayApiError(resp.status_code, method, resp.url, payload)
         return payload
+
+    # --- Cloud Storage（一括レポート。GET のみ）
+    def storage_get(self, url: str, params: dict) -> Any:
+        resp = self.storage_session.get(url, params=params, timeout=HTTP_TIMEOUT)
+        if resp.status_code >= 400:
+            raise PlayApiError(resp.status_code, "GET", resp.url, {"rawText": resp.text[:2000]})
+        return resp
+
+    def storage_list(self, bucket: str, prefix: str) -> list[str]:
+        names: list[str] = []
+        params = {"prefix": prefix, "fields": "items(name),nextPageToken"}
+        while True:
+            res = self.storage_get(f"{STORAGE_BASE}/{bucket}/o", params).json()
+            names += [i["name"] for i in res.get("items", [])]
+            if not res.get("nextPageToken"):
+                return names
+            params["pageToken"] = res["nextPageToken"]
+
+    def storage_download(self, bucket: str, name: str) -> bytes:
+        return self.storage_get(f"{STORAGE_BASE}/{bucket}/o/{quote(name, safe='')}", {"alt": "media"}).content
 
     # --- monetization.subscriptions
     def list_subscriptions(self, package: str, page_size: int | None, page_token: str | None) -> dict:
@@ -217,6 +248,45 @@ def require(args: dict, name: str, typ=str) -> Any:
     return v
 
 
+# ---------------------------------------------------------------- install reports
+# CSV の列名 -> 出力キー。"Total User Installs" は実データで常に 0 のため返さない。
+INSTALL_COLUMNS = {
+    "Active Device Installs": "activeDeviceInstalls",
+    "Daily Device Installs": "dailyDeviceInstalls",
+    "Daily Device Uninstalls": "dailyDeviceUninstalls",
+    "Daily User Installs": "dailyUserInstalls",
+    "Daily User Uninstalls": "dailyUserUninstalls",
+}
+
+
+def reports_bucket() -> str:
+    bucket = os.environ.get(REPORTS_BUCKET_ENV, "").strip()
+    path = os.path.expanduser(REPORTS_BUCKET_FILE)
+    if not bucket and os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            bucket = f.readline().strip()
+    bucket = bucket.removeprefix("gs://").split("/")[0]
+    if not re.fullmatch(r"pubsite_prod_[A-Za-z0-9_]+", bucket):
+        raise ValueError(f"reports bucket is not configured: set {REPORTS_BUCKET_ENV} or write it to {REPORTS_BUCKET_FILE} "
+                         "(Play Console > Download reports > Statistics > Copy Cloud Storage URI; pubsite_prod_...)")
+    return bucket
+
+
+def parse_install_csv(data: bytes) -> list[dict]:
+    rows = []
+    reader = csv.DictReader(io.StringIO(data.decode("utf-16")))
+    missing = {"Date", *INSTALL_COLUMNS} - set(reader.fieldnames or [])
+    if missing:
+        raise RuntimeError(f"unexpected CSV columns; missing {sorted(missing)}")
+    for r in reader:
+        row: dict[str, Any] = {"date": r["Date"]}
+        for column, key in INSTALL_COLUMNS.items():
+            value = (r.get(column) or "").strip()
+            row[key] = int(value) if value else None
+        rows.append(row)
+    return sorted(rows, key=lambda x: x["date"])
+
+
 # ---------------------------------------------------------------- tools
 TOOLS: list[dict] = [
     {
@@ -255,6 +325,23 @@ TOOLS: list[dict] = [
             "properties": {
                 "packageName": {"type": "string", "description": "アプリのパッケージ名"},
                 "track": {"type": "string", "default": "production", "description": "トラック名: production / beta / alpha / internal など（省略時 production）"},
+            },
+            "required": ["packageName"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "play_get_install_stats",
+        "description": (
+            "アプリのインストール数（日次）を Play の一括レポート CSV（stats/installs の overview）から返す（読み取り専用）。"
+            "activeDeviceInstalls はインストールされている端末数で、ユーザー数ではない。数日遅れで更新されるので latest.date を確認すること。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "packageName": {"type": "string", "description": "アプリのパッケージ名"},
+                "month": {"type": "string", "pattern": "^[0-9]{4}-?(0[1-9]|1[0-2])$",
+                          "description": "対象月 YYYY-MM（省略時はレポートがある最新の月）"},
             },
             "required": ["packageName"],
             "additionalProperties": False,
@@ -469,6 +556,31 @@ def tool_get_track(c: PlayClient, a: dict) -> dict:
         })
     return {"packageName": package, "track": tr.get("track", track), "releases": releases,
             "edit": {"id": edit_id, "committed": False, "deleted": deleted}}
+
+
+def tool_get_install_stats(c: PlayClient, a: dict) -> dict:
+    package = require(a, "packageName")
+    if not re.fullmatch(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+", package):
+        raise ValueError(f"invalid packageName: {package}")
+    month = a.get("month")
+    if month is not None:
+        if not isinstance(month, str) or not re.fullmatch(r"[0-9]{4}-?(0[1-9]|1[0-2])", month):
+            raise ValueError("month must be YYYY-MM")
+        month = month.replace("-", "")
+    bucket = reports_bucket()
+    prefix = f"stats/installs/installs_{package}_"
+    pattern = re.compile(re.escape(prefix) + r"([0-9]{6})_overview\.csv")
+    files = {m.group(1): m.group(0) for m in map(pattern.fullmatch, c.storage_list(bucket, prefix)) if m}
+    available = [f"{k[:4]}-{k[4:]}" for k in sorted(files)]
+    if not files:
+        raise ValueError(f"no install report for {package} (no stats/installs overview CSV in the bucket)")
+    month = month or max(files)
+    if month not in files:
+        raise ValueError(f"no install report for {package} in {month[:4]}-{month[4:]} (available: {available})")
+    rows = parse_install_csv(c.storage_download(bucket, files[month]))
+    totals = {key: sum(r[key] or 0 for r in rows) for key in INSTALL_COLUMNS.values() if key.startswith("daily")}
+    return {"packageName": package, "month": f"{month[:4]}-{month[4:]}", "availableMonths": available,
+            "latest": rows[-1] if rows else None, "monthTotals": totals, "days": rows}
 
 
 def tool_patch_base_plan_price(c: PlayClient, a: dict) -> dict:
@@ -702,6 +814,7 @@ HANDLERS = {
     "play_list_subscriptions": tool_list_subscriptions,
     "play_get_subscription": tool_get_subscription,
     "play_get_track": tool_get_track,
+    "play_get_install_stats": tool_get_install_stats,
     "play_patch_base_plan_price": tool_patch_base_plan_price,
     "play_get_listings": tool_get_listings,
     "play_create_edit": tool_create_edit,
@@ -770,7 +883,7 @@ def handle_message(msg: dict) -> dict | None:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": "Google Play Android Publisher API wrapper. Read tools: play_list_subscriptions, "
-                            "play_get_subscription, play_get_track, play_get_listings, play_validate_edit. "
+                            "play_get_subscription, play_get_track, play_get_listings, play_get_install_stats, play_validate_edit. "
                             "Write tools: play_patch_base_plan_price; store listing edits via play_create_edit -> "
                             "play_update_listings / play_upload_feature_graphic -> play_commit_edit (confirm=true; "
                             "commit sends the changes for review) or play_delete_edit.",
